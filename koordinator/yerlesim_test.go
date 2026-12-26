@@ -6,7 +6,7 @@ import (
 	"os"            // ReadFile, WriteFile
 	"path/filepath" // Join
 	"testing"
-
+	"errors"
 	"vektordeposu/kumepb" // UyeOlIstek
 )
 
@@ -144,4 +144,24 @@ func TestKatalogKurtarma(t *testing.T) {
 		t.Errorf("Toplam = %d, 101 bekleniyordu", y3.Toplam())
 	}
 	y3.dosya.Kapat()
+}
+
+func TestEkleHatalari(t *testing.T) {
+	y, err := YeniShardYerlesim(testKumesi(t, 3), 2, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer y.dosya.Kapat()
+
+	// Düğümler gerçekte çalışmıyor: iki kez denense de VAR dönmemeli.
+	for range 2 {
+		err := y.Ekle(context.Background(), 7, "deneme", make([]byte, 1536))
+		if !errors.Is(err, ErrYetersizKopya) {
+			t.Errorf("beklenen YETERSIZ_KOPYA: %v", err)
+		}
+	}
+	y.katalog[8] = []uint32{1, 2}
+	if err := y.Ekle(context.Background(), 8, "deneme", nil); !errors.Is(err, ErrVar) {
+		t.Errorf("beklenen VAR: %v", err)
+	}
 }
