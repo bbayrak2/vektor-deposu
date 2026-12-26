@@ -11,6 +11,7 @@ import (
 	"time"    // Second
 
 	"vektordeposu/vektor" // Sonuc, EnIyiK
+	"vektordeposu/kumepb" // KaydetIstek
 )
 
 // Yerlesim, kayıtların hangi düğümlerde saklanacağına karar veren ve kayıtları
@@ -291,8 +292,78 @@ func (y *ShardYerlesim) adaylar(id uint64) []uint32 {
 // düğümüne paralel Kaydet (3 sn), başarısız olanın yerine sıradaki aday; R onay
 // gelince katalog.log'a 'K' kaydı → fsync → nil.
 func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-	// TODO
-	return ErrYapilmadi
+	// 1. Kontrol et ve id'yi "işlemde" diye ayır.
+	y.mu.Lock()
+	_, kayitli := y.katalog[id]
+	_, suruyor := y.bekleyen[id]
+	if kayitli || suruyor {
+		y.mu.Unlock()
+		return ErrVar
+	}
+	if err := y.haritaGuncelle(); err != nil {
+		y.mu.Unlock()
+		return err
+	}
+	adaylar := y.adaylar(id)
+	y.bekleyen[id] = struct{}{}
+	y.mu.Unlock() // ağ çağrıları sırasında kilit tutulmaz
+
+	// Fonksiyon nasıl biterse bitsin ayırmayı kaldır.
+	defer func() {
+		y.mu.Lock()
+		delete(y.bekleyen, id)
+		y.mu.Unlock()
+	}()
+
+	// 2. R onay toplanana ya da aday kalmayana kadar paralel yaz.
+	var onayli []uint32
+	for len(onayli) < y.kopya {
+		eksik := y.kopya - len(onayli)
+		if len(adaylar) < eksik {
+			return ErrYetersizKopya
+		}
+		grup := adaylar[:eksik]
+		adaylar = adaylar[eksik:]
+
+		sonuc := make(chan uint32, len(grup))
+		for _, d := range grup {
+			go func() {
+				if y.kopyayaYaz(ctx, d, id, metin, v) {
+					sonuc <- d
+				} else {
+					sonuc <- 0 // düğüm id'leri 1'den başlar
+				}
+			}()
+		}
+		for range grup {
+			if d := <-sonuc; d != 0 {
+				onayli = append(onayli, d)
+			}
+		}
+	}
+
+	// 3. Önce katalog diske (fsync), sonra bellek, sonra OK.
+	if err := y.dosya.yaz(katalogKaydi(id, onayli)); err != nil {
+		return err
+	}
+	y.mu.Lock()
+	y.katalog[id] = onayli
+	y.mu.Unlock()
+	return nil
+}
+
+// kopyayaYaz, kaydı tek bir düğüme en çok 3 sn bekleyerek yazar.
+func (y *ShardYerlesim) kopyayaYaz(ctx context.Context, dugum uint32, id uint64, metin string, v []byte) bool {
+	c, err := y.kume.Istemci(dugum)
+	if err != nil {
+		return false
+	}
+	ctx, iptal := context.WithTimeout(ctx, kaydetZamanAsimi)
+	defer iptal()
+	_, err = c.Kaydet(ctx, &kumepb.KaydetIstek{Id: id, Metin: metin, Vektor: v})
+	return err == nil
+}
+
 }
 
 // Getir: Adım 3. Katalogdaki kopyalar sırayla denenecek (canlılar önce,
