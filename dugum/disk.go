@@ -42,7 +42,6 @@ package dugum
 import (
 	"encoding/binary" // LittleEndian
 	"fmt"				  // Errorf
-	"encoding/binary" // LittleEndian
 	"os"				  // OpenFile,MkdirAll,File
 	"path/filepath"		  // Join
 	"sync"                // RWMutex
