@@ -364,7 +364,7 @@ func (y *ShardYerlesim) kopyayaYaz(ctx context.Context, dugum uint32, id uint64,
 	return err == nil
 }
 
-}
+
 
 // Getir: Adım 3. Katalogdaki kopyalar sırayla denenecek (canlılar önce,
 // her biri 1 sn zaman aşımı); hiçbiri cevap vermezse ErrErisilemez.
