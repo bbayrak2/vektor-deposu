@@ -40,6 +40,7 @@ package dugum
 // hash/crc32, sync. Hazır veritabanı kütüphanesi kullanılamaz.
 
 import (
+	"math"     // Float32fromb'ts
 	"encoding/binary" // LittleEndian
 	"fmt"             // Errorf
 	"os"				  // OpenFile,MkdirAll,File
@@ -47,12 +48,13 @@ import (
 	"sync"                // RWMutex
 	"vektordeposu/vektor" // Sonuc
 	"hash/crc32"      // ChecksumIEEE
+	"syscall" //mmap,munmap
 )
  const (
 	metinBaslik = 8+4+4 //id (uint64) + uzunluk (uint32) + crc32 (uint32) = 16
 	vektorKayit = 8 + vektor.Bayt // id (uint64) + 384 × float32 = 1544
 )
-
+var haritaBaslangic = 64 << 20
 type DiskDepo struct {
 	klasor string
 	mu sync.RWMutex
@@ -122,7 +124,11 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 		return nil, err
 	}
 	d.vektorBoyut = vbilgi.Size()
-
+		// vektor.dat'ı belleğe eşle (mmap)
+	if err := d.haritaBuyut(d.vektorBoyut); err != nil {
+		d.Kapat()
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -148,6 +154,12 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 	// (c) Aynı id daha önce kaydedildiyse hiçbir şey yazma
 	if _, var_ := d.ofset[id]; var_ {
 		return nil
+	}
+		// Yeni vektör eşlenmiş alana sığmıyorsa alanı önce büyüt
+	if d.vektorBoyut+vektorKayit > int64(len(d.harita)) {
+		if err := d.haritaBuyut(d.vektorBoyut + vektorKayit); err != nil {
+			return err
+		}
 	}
 
 	// (d) metin.dat kaydını hazırla: [id][uzunluk][crc32][metin]
@@ -227,9 +239,73 @@ func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 	return string(m), true, nil
 }
 
+// haritaBuyut, vektor.dat'ı en az "gereken" bayt kadar kapsayacak biçimde
+// yeniden eşlemektedir. Yalnızca yazma kilidi (Lock) altında çağrılmalıdır.
+func (d *DiskDepo) haritaBuyut(gereken int64) error {
+	kapasite := int64(haritaBaslangic)
+	if len(d.harita) > 0 {
+		kapasite = int64(len(d.harita))
+	}
+	for kapasite < gereken {
+		kapasite *= 2
+	}
+	if kapasite == int64(len(d.harita)) {
+		return nil // zaten yeterince büyük
+	}
+
+	// Eski eşlemeyi kaldır (munmap)
+	if d.harita != nil {
+		if err := syscall.Munmap(d.harita); err != nil {
+			return fmt.Errorf("munmap: %w", err)
+		}
+		d.harita = nil
+	}
+
+	// Yeni, daha büyük eşleme (mmap). Dosyadan büyük olabilir: dosya büyüdükçe
+	// yeni kayıtlar MAP_SHARED sayesinde bu alanda kendiliğinden görünür.
+	h, err := syscall.Mmap(int(d.vektorDosya.Fd()), 0, int(kapasite),
+		syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return fmt.Errorf("mmap: %w", err)
+	}
+	d.harita = h
+	return nil
+}
+
+
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-	// TODO
-	return nil, ErrYapilmadi
+	// (a) Girdi kontrolü
+	if len(sorgu) != vektor.Boyut {
+		return nil, vektor.ErrBoyut
+	}
+
+	// (b) Okuma kilidi: arama sürerken eşleme kaldırılamaz
+	d.mu.RLock()
+	n := int(d.vektorBoyut / vektorKayit) // tam kayıt sayısı
+	sonuclar := make([]vektor.Sonuc, 0, n)
+	v := make([]float32, vektor.Boyut)
+
+	// (c) Her vektörü eşlenmiş bellekten oku ve skorla
+	for i := 0; i < n; i++ {
+		kayit := d.harita[i*vektorKayit : (i+1)*vektorKayit]
+		id := binary.LittleEndian.Uint64(kayit[0:8])
+		for j := range v {
+			v[j] = math.Float32frombits(binary.LittleEndian.Uint32(kayit[8+4*j:]))
+		}
+		sonuclar = append(sonuclar, vektor.Sonuc{ID: id, Skor: vektor.IcCarpim(sorgu, v)})
+	}
+	d.mu.RUnlock()
+
+	// (d) En iyi k sonucu seç ve metinlerini ekle
+	sonuclar = vektor.EnIyiK(sonuclar, k)
+	for i := range sonuclar {
+		metin, _, err := d.Getir(sonuclar[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		sonuclar[i].Metin = metin
+	}
+	return sonuclar, nil
 }
 
 func (d *DiskDepo) Sayi() int {
@@ -242,6 +318,13 @@ func (d *DiskDepo) Kapat() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var ilkHata error
+	if d.harita != nil {
+		if err := syscall.Munmap(d.harita); err != nil {
+			ilkHata = err
+		}
+		d.harita = nil
+	}
+
 	if d.metinDosya != nil {
 		if err := d.metinDosya.Close(); err != nil && ilkHata == nil {
 			ilkHata = err
