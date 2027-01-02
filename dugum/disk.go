@@ -142,16 +142,16 @@ func klasoruSenkronla(klasor string) error {
 }
 
 func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
-	// (a) Girdi kontrolü
+	//  Girdi kontrolü
 	if len(v) != vektor.Bayt {
 		return vektor.ErrBoyut
 	}
 
-	// (b) Yazma kilidi
+	//  Yazma kilidi
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// (c) Aynı id daha önce kaydedildiyse hiçbir şey yazma
+	//  Aynı id daha önce kaydedildiyse hiçbir şey yazma
 	if _, var_ := d.ofset[id]; var_ {
 		return nil
 	}
@@ -162,7 +162,7 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 		}
 	}
 
-	// (d) metin.dat kaydını hazırla: [id][uzunluk][crc32][metin]
+	//  metin.dat kaydını hazırla: [id][uzunluk][crc32][metin]
 	m := []byte(metin)
 	mk := make([]byte, metinBaslik+len(m))
 	binary.LittleEndian.PutUint64(mk[0:8], id)
@@ -170,7 +170,7 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 	binary.LittleEndian.PutUint32(mk[12:16], crc32.ChecksumIEEE(m))
 	copy(mk[16:], m)
 
-	// (e) 1. metni yaz → fsync
+	//  1. metni yaz → fsync
 	if _, err := d.metinDosya.Write(mk); err != nil {
 		d.geriAl()
 		return fmt.Errorf("metin yazılamadı: %w", err)
@@ -180,7 +180,7 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 		return fmt.Errorf("metin fsync: %w", err)
 	}
 
-	// (f) vektor.dat kaydını hazırla: [id][1536 bayt vektör]
+	//  vektor.dat kaydını hazırla: [id][1536 bayt vektör]
 	vk := make([]byte, vektorKayit)
 	binary.LittleEndian.PutUint64(vk[0:8], id)
 	copy(vk[8:], v)
@@ -195,7 +195,7 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 		return fmt.Errorf("vektör fsync: %w", err)
 	}
 
-	// (h) 3. ikisi de diskte: bellekteki bilgileri güncelle, onay ver
+	//  3. ikisi de diskte: bellekteki bilgileri güncelle, onay ver
 	d.ofset[id] = d.metinBoyut
 	d.metinBoyut += int64(len(mk))
 	d.vektorBoyut += vektorKayit
@@ -208,17 +208,17 @@ func (d *DiskDepo) geriAl() {
 }
 
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
-	// (a) Okuma kilidi: birden fazla Getir aynı anda çalışabilir
+	//  Okuma kilidi: birden fazla Getir aynı anda çalışabilir
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	// (b) Rehbere bak: kayıt yoksa "bulunamadı"
+	//  Rehbere bak: kayıt yoksa "bulunamadı"
 	ofs, var_ := d.ofset[id]
 	if !var_ {
 		return "", false, nil
 	}
 
-	// (c) Başlığı oku (pread): [id 8][uzunluk 4][crc 4]
+	//  Başlığı oku (pread): [id 8][uzunluk 4][crc 4]
 	baslik := make([]byte, metinBaslik)
 	if _, err := d.metinDosya.ReadAt(baslik, ofs); err != nil {
 		return "", false, fmt.Errorf("başlık okunamadı: %w", err)
@@ -226,13 +226,13 @@ func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 	uzunluk := binary.LittleEndian.Uint32(baslik[8:12])
 	crc := binary.LittleEndian.Uint32(baslik[12:16])
 
-	// (d) Metni oku (pread): başlığın hemen arkasından
+	//  Metni oku (pread): başlığın hemen arkasından
 	m := make([]byte, uzunluk)
 	if _, err := d.metinDosya.ReadAt(m, ofs+metinBaslik); err != nil {
 		return "", false, fmt.Errorf("metin okunamadı: %w", err)
 	}
 
-	// (e) CRC kontrolü: diskteki kayıt bozulmuş mu?
+	//  CRC kontrolü: diskteki kayıt bozulmuş mu?
 	if crc32.ChecksumIEEE(m) != crc {
 		return "", false, fmt.Errorf("kayıt %d bozuk (CRC tutmuyor)", id)
 	}
@@ -274,18 +274,18 @@ func (d *DiskDepo) haritaBuyut(gereken int64) error {
 
 
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-	// (a) Girdi kontrolü
+	//  Girdi kontrolü
 	if len(sorgu) != vektor.Boyut {
 		return nil, vektor.ErrBoyut
 	}
 
-	// (b) Okuma kilidi: arama sürerken eşleme kaldırılamaz
+	//  Okuma kilidi: arama sürerken eşleme kaldırılamaz
 	d.mu.RLock()
 	n := int(d.vektorBoyut / vektorKayit) // tam kayıt sayısı
 	sonuclar := make([]vektor.Sonuc, 0, n)
 	v := make([]float32, vektor.Boyut)
 
-	// (c) Her vektörü eşlenmiş bellekten oku ve skorla
+	//  Her vektörü eşlenmiş bellekten oku ve skorla
 	for i := 0; i < n; i++ {
 		kayit := d.harita[i*vektorKayit : (i+1)*vektorKayit]
 		id := binary.LittleEndian.Uint64(kayit[0:8])
@@ -296,7 +296,7 @@ func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
 	}
 	d.mu.RUnlock()
 
-	// (d) En iyi k sonucu seç ve metinlerini ekle
+	//  En iyi k sonucu seç ve metinlerini ekle
 	sonuclar = vektor.EnIyiK(sonuclar, k)
 	for i := range sonuclar {
 		metin, _, err := d.Getir(sonuclar[i].ID)
