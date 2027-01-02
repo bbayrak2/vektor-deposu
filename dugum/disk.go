@@ -196,8 +196,35 @@ func (d *DiskDepo) geriAl() {
 }
 
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
-	// TODO: id → ofset haritasından metin.dat'taki yeri bulunuz (pread kullanılabilir).
-	return "", false, ErrYapilmadi
+	// (a) Okuma kilidi: birden fazla Getir aynı anda çalışabilir
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	// (b) Rehbere bak: kayıt yoksa "bulunamadı"
+	ofs, var_ := d.ofset[id]
+	if !var_ {
+		return "", false, nil
+	}
+
+	// (c) Başlığı oku (pread): [id 8][uzunluk 4][crc 4]
+	baslik := make([]byte, metinBaslik)
+	if _, err := d.metinDosya.ReadAt(baslik, ofs); err != nil {
+		return "", false, fmt.Errorf("başlık okunamadı: %w", err)
+	}
+	uzunluk := binary.LittleEndian.Uint32(baslik[8:12])
+	crc := binary.LittleEndian.Uint32(baslik[12:16])
+
+	// (d) Metni oku (pread): başlığın hemen arkasından
+	m := make([]byte, uzunluk)
+	if _, err := d.metinDosya.ReadAt(m, ofs+metinBaslik); err != nil {
+		return "", false, fmt.Errorf("metin okunamadı: %w", err)
+	}
+
+	// (e) CRC kontrolü: diskteki kayıt bozulmuş mu?
+	if crc32.ChecksumIEEE(m) != crc {
+		return "", false, fmt.Errorf("kayıt %d bozuk (CRC tutmuyor)", id)
+	}
+	return string(m), true, nil
 }
 
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
