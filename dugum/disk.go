@@ -40,24 +40,159 @@ package dugum
 // hash/crc32, sync. Hazır veritabanı kütüphanesi kullanılamaz.
 
 import (
+	"encoding/binary" // LittleEndian
+	"fmt"             // Errorf
+	"os"				  // OpenFile,MkdirAll,File
+	"path/filepath"		  // Join
+	"sync"                // RWMutex
 	"vektordeposu/vektor" // Sonuc
+	"hash/crc32"      // ChecksumIEEE
+)
+ const (
+	metinBaslik = 8+4+4 //id (uint64) + uzunluk (uint32) + crc32 (uint32) = 16
+	vektorKayit = 8 + vektor.Bayt // id (uint64) + 384 × float32 = 1544
 )
 
 type DiskDepo struct {
 	klasor string
-	// TODO: açık dosyalar, id → ofset haritası, mmap edilmiş bölge, kilitler...
+	mu sync.RWMutex
+
+	metinDosya  *os.File
+	vektorDosya *os.File
+
+	metinBoyut int64
+	vektorBoyut int64
+
+	ofset map[uint64]int64
+
+	harita []byte
+	vsayi  int}
+
+
+
+	// AcDiskDepo, klasördeki dosyaları açmakta (yoksa oluşturmakta), kurtarma
+// adımlarını uygulamakta ve depoyu kullanıma hazırlamaktadır.
+
+
+
+func AcDiskDepo(klasor string) (*DiskDepo, error) {
+	//  Klasör yoksa oluştur
+	if err := os.MkdirAll(klasor, 0o755); err != nil {
+		return nil, fmt.Errorf("klasör oluşturulamadı: %w", err)
+	}
+
+	//  Dosyaları aç
+	flags := os.O_RDWR | os.O_CREATE | os.O_APPEND
+
+	mf, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), flags, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("metin.dat açılamadı: %w", err)
+	}
+	vf, err := os.OpenFile(filepath.Join(klasor, "vektor.dat"), flags, 0o644)
+	if err != nil {
+		mf.Close()
+		return nil, fmt.Errorf("vektor.dat açılamadı: %w", err)
+	}
+
+	// Klasörü fsync et
+	if err := klasoruSenkronla(klasor); err != nil {
+		mf.Close()
+		vf.Close()
+		return nil, err
+	}
+
+	// Yapıyı doldur
+	d := &DiskDepo{
+		klasor:      klasor,
+		metinDosya:  mf,
+		vektorDosya: vf,
+		ofset:       make(map[uint64]int64),
+	}
+
+	// Dosyanın boyutunu al
+	bilgi, err := mf.Stat()
+	if err != nil {
+		d.Kapat()
+		return nil, err
+	}
+	d.metinBoyut = bilgi.Size()
+		vbilgi, err := vf.Stat()
+	if err != nil {
+		d.Kapat()
+		return nil, err
+	}
+	d.vektorBoyut = vbilgi.Size()
+
+	return d, nil
 }
 
-// AcDiskDepo, klasördeki dosyaları açmakta (yoksa oluşturmakta), kurtarma
-// adımlarını uygulamakta ve depoyu kullanıma hazırlamaktadır.
-func AcDiskDepo(klasor string) (*DiskDepo, error) {
-	// TODO
-	return nil, ErrYapilmadi
+func klasoruSenkronla(klasor string) error {
+	k, err := os.Open(klasor)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.Sync()
 }
 
 func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
-	// TODO
-	return ErrYapilmadi
+	// (a) Girdi kontrolü
+	if len(v) != vektor.Bayt {
+		return vektor.ErrBoyut
+	}
+
+	// (b) Yazma kilidi
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	// (c) Aynı id daha önce kaydedildiyse hiçbir şey yazma
+	if _, var_ := d.ofset[id]; var_ {
+		return nil
+	}
+
+	// (d) metin.dat kaydını hazırla: [id][uzunluk][crc32][metin]
+	m := []byte(metin)
+	mk := make([]byte, metinBaslik+len(m))
+	binary.LittleEndian.PutUint64(mk[0:8], id)
+	binary.LittleEndian.PutUint32(mk[8:12], uint32(len(m)))
+	binary.LittleEndian.PutUint32(mk[12:16], crc32.ChecksumIEEE(m))
+	copy(mk[16:], m)
+
+	// (e) 1. metni yaz → fsync
+	if _, err := d.metinDosya.Write(mk); err != nil {
+		d.geriAl()
+		return fmt.Errorf("metin yazılamadı: %w", err)
+	}
+	if err := d.metinDosya.Sync(); err != nil {
+		d.geriAl()
+		return fmt.Errorf("metin fsync: %w", err)
+	}
+
+	// (f) vektor.dat kaydını hazırla: [id][1536 bayt vektör]
+	vk := make([]byte, vektorKayit)
+	binary.LittleEndian.PutUint64(vk[0:8], id)
+	copy(vk[8:], v)
+
+	// (g) 2. vektörü yaz → fsync
+	if _, err := d.vektorDosya.Write(vk); err != nil {
+		d.geriAl()
+		return fmt.Errorf("vektör yazılamadı: %w", err)
+	}
+	if err := d.vektorDosya.Sync(); err != nil {
+		d.geriAl()
+		return fmt.Errorf("vektör fsync: %w", err)
+	}
+
+	// (h) 3. ikisi de diskte: bellekteki bilgileri güncelle, onay ver
+	d.ofset[id] = d.metinBoyut
+	d.metinBoyut += int64(len(mk))
+	d.vektorBoyut += vektorKayit
+	return nil
+}
+
+func (d *DiskDepo) geriAl() {
+	d.metinDosya.Truncate(d.metinBoyut)
+	d.vektorDosya.Truncate(d.vektorBoyut)
 }
 
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
@@ -71,11 +206,26 @@ func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
 }
 
 func (d *DiskDepo) Sayi() int {
-	// TODO
-	return 0
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.ofset)
 }
 
 func (d *DiskDepo) Kapat() error {
-	// TODO: munmap, close
-	return nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var ilkHata error
+	if d.metinDosya != nil {
+		if err := d.metinDosya.Close(); err != nil && ilkHata == nil {
+			ilkHata = err
+		}
+		d.metinDosya = nil
+	}
+	if d.vektorDosya != nil {
+		if err := d.vektorDosya.Close(); err != nil && ilkHata == nil {
+			ilkHata = err
+		}
+		d.vektorDosya = nil
+	}
+	return ilkHata
 }
